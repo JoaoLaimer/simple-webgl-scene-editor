@@ -1,4 +1,4 @@
-import compileShader from "./modules";
+import compileShader from "./modules.js";
 
 const canvas = document.querySelector('canvas');
 const gl = canvas.getContext('webgl');
@@ -23,4 +23,20 @@ const fragmentShaderSource = `
         gl_FragColor = vec4(1, 0.5, 0.5, 1);
     }
 `;
+
+const vertexShader = compileShader(gl, vertexShaderSource, gl.VERTEX_SHADER);
+const fragmentShader = compileShader(gl, fragmentShaderSource, gl.FRAGMENT_SHADER);
+
+const positionLocation = gl.getAttribLocation(program, 'position');
+const modelViewMatrixLocation = gl.getUniformLocation(program, 'modelViewMatrix');
+const projectionMatrixLocation = gl.getUniformLocation(program, 'projectionMatrix');
+
+const projectionMatrix = mat4.create();
+mat4.perspective(projectionMatrix, Math.PI / 4, canvas.width / canvas.height, 0.1, 100.0);
+
+const modelViewMatrix = mat4.create();
+mat4.translate(modelViewMatrix, modelViewMatrix, [0, 0, -5]);
+
+
+
 

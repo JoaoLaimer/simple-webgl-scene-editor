@@ -1,4 +1,4 @@
-function compileShader(gl, source, type) {
+export default function compileShader(gl, source, type) {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
@@ -7,5 +7,6 @@ function compileShader(gl, source, type) {
         gl.deleteShader(shader);
         return null;
     }
+    console.log("Shader compiled successfully");
     return shader;
 }
