@@ -1,6 +1,6 @@
 "use strict";
 
-import { parseOBJ, setupModelsButtons } from "./modules.js";
+import { parseOBJ, setupModelsButtons, parseMTL, parseMapArgs, makeIndexIterator, makeUnindexedIterator, subtractVector2, generateTangents } from "./modules.js";
 
 async function main() {
     const canvas = document.querySelector("#canvas");
@@ -10,11 +10,14 @@ async function main() {
     }
 
     const select = document.querySelector("select");
+    const save = document.getElementById("Save");
+    const load = document.getElementById("Load");    
 
     const obj = await loadModels();
+    const mtl = await loadMtl();
 
     const totalObjects = obj.geometries.length;
-
+    console.log(mtl);
     console.log(obj);
 
     async function loadModels()
@@ -24,82 +27,199 @@ async function main() {
       var objects = {geometries: [], materialLibs: []};
       for(let i = 0; i < json.length; i++)
       {
-        const res = await fetch(`./${json[i]}`);
+        const res = await fetch(`./obj/${json[i]}`);
         const text = await res.text();
         
         var obj = parseOBJ(text);
-        console.log(obj);
         objects.geometries.push(obj.geometries[0]);
         objects.materialLibs.push(obj.materialLibs[0]);
 
       }
-      console.log(objects);
       return objects;
   }
+
+  async function loadMtl()
+  {
+    const response = await fetch('./mtls');
+    const json = await response.json();
+
+    var materials = [];
+    for(let i = 0; i < json.length; i++)
+    {
+      const res = await fetch(`./mtl/${json[i]}`);
+      const text = await res.text();
+      
+      var mtl = parseMTL(text);
+      materials.push(mtl);
+    }
+    return materials;
+  }
   
-    const vs = `#version 300 es
-    in vec4 a_position;
-    in vec3 a_normal;
-    in vec4 a_color;
-
-    uniform mat4 u_projection;
-    uniform mat4 u_view;
-    uniform mat4 u_world;
-
-    out vec3 v_normal;
-    out vec4 v_color;
-
-    void main() {
-      gl_Position = u_projection * u_view * u_world * a_position;
-      v_normal = mat3(u_world) * a_normal;
-
-      v_color = a_color;
+  const textures = {
+    defaultWhite: twgl.createTexture(gl, {src: [255, 255, 255, 255]}),
+    defaultNormal: twgl.createTexture(gl, {src: [127, 127, 255, 0]}),
+  };
+  mtl.forEach( (materials) => {
+    for (const material of Object.values(materials)) {
+      Object.entries(material)
+        .filter(([key]) => key.endsWith('Map'))
+        .forEach(([key, filename]) => {
+          let texture = textures[filename];
+          if (!texture) {
+            const textureHref = "./furniturebits_texture.png"
+            texture = twgl.createTexture(gl, {src: textureHref, flipY: true});
+            textures[filename] = texture;
+          }
+          material[key] = texture;
+        });
     }
-    `;
+  });
 
-    const fs = `#version 300 es
-    precision highp float;
+  mtl.forEach((material) => {
+    Object.values(material).forEach((m) => {
+      m.shininess = 25;
+      m.specular = [3, 2, 1];
+    });
+  });
 
-    in vec3 v_normal;
-    in vec4 v_color;
+  const vs = `#version 300 es
+  in vec4 a_position;
+  in vec3 a_normal;
+  in vec3 a_tangent;
+  in vec2 a_texcoord;
+  in vec4 a_color;
 
-    uniform vec4 u_diffuse;
-    uniform vec3 u_lightDirection;
-    
-    uniform vec4 u_colorMult;
+  uniform mat4 u_projection;
+  uniform mat4 u_view;
+  uniform mat4 u_world;
+  uniform vec3 u_viewWorldPosition;
 
-    out vec4 outColor;
+  out vec3 v_normal;
+  out vec3 v_tangent;
+  out vec3 v_surfaceToView;
+  out vec2 v_texcoord;
+  out vec4 v_color;
 
-    void main() {
-      vec3 normal = normalize(v_normal);
-      float fakeLight = dot(u_lightDirection, normal) * .5 + .5;
-      outColor =  vec4(u_diffuse.rgb * fakeLight, u_diffuse.a);
-      //outColor = v_color * u_colorMult;
-    }
-    `;
+  void main() {
+    vec4 worldPosition = u_world * a_position;
+    gl_Position = u_projection * u_view * worldPosition;
+    v_surfaceToView = u_viewWorldPosition - worldPosition.xyz;
+
+    mat3 normalMat = mat3(u_world);
+    v_normal = normalize(normalMat * a_normal);
+    v_tangent = normalize(normalMat * a_tangent);
+
+    v_texcoord = a_texcoord;
+    v_color = a_color;
+  }
+  `;
+
+  const fs = `#version 300 es
+  precision highp float;
+
+  in vec3 v_normal;
+  in vec3 v_tangent;
+  in vec3 v_surfaceToView;
+  in vec2 v_texcoord;
+  in vec4 v_color;
+
+  uniform vec3 diffuse;
+  uniform sampler2D diffuseMap;
+  uniform vec3 ambient;
+  uniform vec3 emissive;
+  uniform vec3 specular;
+  uniform sampler2D specularMap;
+  uniform float shininess;
+  uniform sampler2D normalMap;
+  uniform float opacity;
+  uniform vec3 u_lightDirection;
+  uniform vec3 u_ambientLight;
+
+  out vec4 outColor;
+
+  void main () {
+    vec3 normal = normalize(v_normal) * ( float( gl_FrontFacing ) * 2.0 - 1.0 );
+    vec3 tangent = normalize(v_tangent) * ( float( gl_FrontFacing ) * 2.0 - 1.0 );
+    vec3 bitangent = normalize(cross(normal, tangent));
+
+    mat3 tbn = mat3(tangent, bitangent, normal);
+    normal = texture(normalMap, v_texcoord).rgb * 2. - 1.;
+    normal = normalize(tbn * normal);
+
+    vec3 surfaceToViewDirection = normalize(v_surfaceToView);
+    vec3 halfVector = normalize(u_lightDirection + surfaceToViewDirection);
+
+    float fakeLight = dot(u_lightDirection, normal) * .5 + .5;
+    float specularLight = clamp(dot(normal, halfVector), 0.0, 1.0);
+    vec4 specularMapColor = texture(specularMap, v_texcoord);
+    vec3 effectiveSpecular = specular * specularMapColor.rgb;
+
+    vec4 diffuseMapColor = texture(diffuseMap, v_texcoord);
+    vec3 effectiveDiffuse = diffuse * diffuseMapColor.rgb * v_color.rgb;
+    float effectiveOpacity = opacity * diffuseMapColor.a * v_color.a;
+
+    outColor = vec4(
+        emissive +
+        ambient * u_ambientLight +
+        effectiveDiffuse * fakeLight +
+        effectiveSpecular * pow(specularLight, shininess),
+        effectiveOpacity);
+  }
+  `;
 
     twgl.setAttributePrefix("a_");
 
     var programInfo = twgl.createProgramInfo(gl, [vs, fs]);
 
-    var sphereTranslation = [  0, 0, 0];
+    const defaultMaterial = {
+      diffuse: [1, 1, 1],
+      diffuseMap: textures.defaultWhite,
+      normalMap: textures.defaultNormal,
+      ambient: [0, 0, 0],
+      specular: [1, 1, 1],
+      specularMap: textures.defaultWhite,
+      shininess: 400,
+      opacity: 1,
+    };
+    
     function loadObj(index)
     {
         const model = getModel(index)
-        const parts = model.geometries.map(({data}) => {
+        const parts = model.geometries.map(({material, data}) => {
+          
+          if (data.color) {
+            if (data.position.length === data.color.length) {
+              data.color = { numComponents: 3, data: data.color };
+            }
+          } else {
+            data.color = { value: [1, 1, 1, 1] };
+          }
+      
+          if (data.texcoord && data.normal) {
+            data.tangent = generateTangents(data.position, data.texcoord);
+          } else {
+            data.tangent = { value: [1, 0, 0] };
+          }
+      
+          if (!data.texcoord) {
+            data.texcoord = { value: [0, 0] };
+          }
+      
+          if (!data.normal) {
+            data.normal = { value: [0, 0, 1] };
+          }
+          const bufferInfo = twgl.createBufferInfoFromArrays(gl, data);
+          const vao = twgl.createVAOFromBufferInfo(gl, programInfo, bufferInfo);
 
-            const bufferInfo = twgl.createBufferInfoFromArrays(gl, data);
-        
-            const vao = twgl.createVAOFromBufferInfo(gl, programInfo, bufferInfo);
-        
-            return {
-              material: {
-                u_diffuse: [Math.random(), Math.random(), Math.random(), 1],
-              },
-              bufferInfo,
-              vao,
-            };
-        })
+          return {
+            material: {
+              ...defaultMaterial,
+              ...mtl[index][material],
+            },
+            bufferInfo,
+            vao,
+          };
+        });
 
         return parts;
 
@@ -144,7 +264,24 @@ async function main() {
     }
 
     var modelsInCanvas = [];
-    
+
+    save.onclick = async function(){
+      var save = [];
+      modelsInCanvas.forEach((model) => {
+        let item = (({model,objOffset,parts, ...resto}) => resto)(model);
+        save.push(item);
+      });
+      let response = await fetch('/save', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(save),
+      })
+      console.log(response);
+      console.log(save);
+    }
+
     function createCanvasObject(index)
     {
       var model = getModel(index);
@@ -159,7 +296,40 @@ async function main() {
         translation : [0, 0, 0],
         rotation : [0, 0, 0],
         scale : [1, 1, 1],
+        index : index,
       }
+    }
+
+    function loadCanvasObject(object)
+    {
+      var model = getModel(object.index);
+      var objOffset = centerModel(model);
+      var parts = loadObj(object.index);
+
+      return {
+        model : model,
+        objOffset : objOffset,
+        parts : parts,
+        id : model.geometries[0].object,
+        translation : object.translation,
+        rotation : object.rotation,
+        scale : object.scale,
+        index : object.index,
+      }
+    }
+
+    load.onclick = async function(){
+      let response = await fetch('/load');
+      let data = await response.json();
+      console.log(data);
+      data.forEach((object) => {
+        var model = loadCanvasObject(object);
+        modelsInCanvas.push(model);
+        console.log(model);
+        insertOptionToSelector(model.model.geometries[0].object);
+      });
+      console.log(setTransformations(0));
+      requestAnimationFrame(renderCanvas);
     }
 
     function getModel(index)
@@ -271,7 +441,6 @@ async function main() {
         modelsInCanvas[index].rotation = rotation;
         modelsInCanvas[index].scale = scale;
 
-        console.log(modelsInCanvas[index]);
     }
 
     function setTransformations(index){
@@ -289,7 +458,6 @@ async function main() {
         rotation = modelsInCanvas[index].rotation;
         scale = modelsInCanvas[index].scale;
     }
-
 
     select.addEventListener('change', function(){
       var index = getSelectedModel();
@@ -318,16 +486,13 @@ async function main() {
         twgl.setUniforms(programInfo, sharedUniforms);
         twgl.setUniforms(programInfo, {
           u_world : matrix,
-          u_diffuse : [1, 0.7, 0.5, 1],
         });
       
         for (const {material, bufferInfo, vao} of object.parts) {
           // set the attributes for this part.
           gl.bindVertexArray(vao);
           // calls gl.uniform
-          twgl.setUniforms(programInfo, {
-            u_diffuse: [1, 0.7, 0.5, 1],
-          });
+          twgl.setUniforms(programInfo, material);
           twgl.drawBufferInfo(gl, bufferInfo);
         }
       }
@@ -335,17 +500,14 @@ async function main() {
     function drawModelSelection(worldMatrix, sharedUniforms, objOffset, index, time)
     {
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        
-        var colorMult = [1, 0, 0.5, 1],
 
-        worldMatrix = computeMatrix(worldMatrix, sphereTranslation, 0, time); //SPHERE PLACEHOLDER
+        worldMatrix = computeMatrix(worldMatrix, [0, 0, 0], 0, time); //SPHERE PLACEHOLDER
         worldMatrix = m4.translate(worldMatrix, ...objOffset)
 
         gl.useProgram(programInfo.program);
         twgl.setUniforms(programInfo, sharedUniforms)
         twgl.setUniforms(programInfo, {
             u_world : worldMatrix,
-            u_colorMult : colorMult,
         });
 
         var parts = loadObj(index)
@@ -353,9 +515,9 @@ async function main() {
             // set the attributes for this part.
             gl.bindVertexArray(vao);
             // calls gl.uniform
-            twgl.setUniforms(programInfo, {
-              u_diffuse: [1, 0.7, 0.5, 1],
-            });
+            twgl.setUniforms(programInfo,
+              material
+            );
             twgl.drawBufferInfo(gl, bufferInfo);
           }
     }
@@ -392,6 +554,7 @@ async function main() {
           u_view: viewMatrix,
           u_projection: perpectiveObjectProjectionMatrix,
           u_world : worldMatrix,
+          u_viewWorldPositon : cameraMatrix,
         };
 
         gl.viewport(gl.canvas.clientWidth * 0.2, 0, canvasWidth, gl.canvas.height);
@@ -437,6 +600,7 @@ async function main() {
             u_lightDirection: m4.normalize([-1, 3 ,5]),
             u_view: viewMatrix,
             u_projection: perpectiveObjectProjectionMatrix,
+            u_viewWorldPositon: cameraMatrix,
         };
        
         let modelCount = 0
